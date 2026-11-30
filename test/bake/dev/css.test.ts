@@ -193,6 +193,164 @@ devTest("asset referenced in css", {
     await dev.fetch(extractCssUrl(backgroundImage)).expectFile(imageFixtures.bun2);
   },
 });
+devTest("editing a stylesheet imported with the css loader from a file with another extension", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+      body: `<h1>hello world</h1>`,
+    }),
+    "index.ts": `
+      import "./theme.txt" with { type: "css" };
+    `,
+    "theme.txt": `
+      @import "./heading.css";
+      body {
+        color: red;
+      }
+    `,
+    "heading.css": `
+      h1 {
+        color: green;
+      }
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.style("body").color.expect.toBe("red");
+    await c.style("h1").color.expect.toBe("green");
+    // A save used to bundle theme.txt with the text loader of its extension.
+    await dev.write(
+      "theme.txt",
+      `
+        @import "./heading.css";
+        body {
+          color: blue;
+        }
+      `,
+    );
+    await c.style("body").color.expect.toBe("#00f");
+    // A save of a stylesheet that theme.txt imports bundles theme.txt again.
+    await dev.write(
+      "heading.css",
+      `
+        h1 {
+          color: red;
+        }
+      `,
+    );
+    await c.style("h1").color.expect.toBe("red");
+    await c.style("body").color.expect.toBe("#00f");
+  },
+});
+devTest("a hot update keeps the css loader of a Tailwind stylesheet with another extension", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./tailwind-plugin.ts"]
+    `,
+    // The name turns on the list of Tailwind stylesheets, which the dev server bundles again with each hot update.
+    "tailwind-plugin.ts": `
+      export default {
+        name: "tailwind-plugin",
+        setup() {},
+      };
+    `,
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+      body: `hello world`,
+    }),
+    "index.ts": `
+      import "./theme.txt" with { type: "css" };
+      console.log("first");
+    `,
+    "theme.txt": `
+      .tailwind {
+        color: red;
+      }
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("first");
+    await c.style(".tailwind").color.expect.toBe("red");
+    // The hot update used to bundle theme.txt with the text loader of its extension.
+    await c.expectReload(async () => {
+      await dev.patch("index.ts", { find: "first", replace: "second" });
+    });
+    await c.expectMessage("second");
+    await c.style(".tailwind").color.expect.toBe("red");
+  },
+});
+devTest("a stylesheet that a page links and a script imports as text stays a stylesheet on a save", {
+  files: {
+    "index.html": emptyHtmlFile({
+      styles: ["styles.css"],
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import text from "./styles.css" with { type: "text" };
+      console.log("loaded");
+    `,
+    "styles.css": `
+      body {
+        color: red;
+      }
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("loaded");
+    await c.style("body").color.expect.toBe("red");
+    // The only import of styles.css in a script asks for its text. The dev server keeps one module for the file.
+    for (const color of ["blue", "green"]) {
+      await dev.write(
+        "styles.css",
+        `
+          body {
+            color: ${color};
+          }
+        `,
+      );
+      await c.style("body").color.expect.toBe(color === "blue" ? "#00f" : "green");
+    }
+  },
+});
+devTest("an image that a stylesheet references and a script imports as text stays an asset on a save", {
+  files: {
+    "index.html": emptyHtmlFile({
+      styles: ["styles.css"],
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import text from "./bun.png" with { type: "text" };
+      console.log(typeof text);
+    `,
+    "styles.css": `
+      body {
+        background-image: url(./bun.png);
+      }
+    `,
+    "bun.png": imageFixtures.bun,
+  },
+  async test(dev) {
+    // The url that the served stylesheet has for the image.
+    const imageUrl = async () => {
+      const href = (await (await dev.fetch("/")).text()).match(/<link rel="stylesheet"[^>]*href="([^"]+)"/)![1];
+      const stylesheet = await (await dev.fetch(href)).text();
+      return stylesheet.match(/url\(["']?([^"')]+)["']?\)/)![1];
+    };
+    await dev.fetch("/").expect.toInclude("<script");
+
+    // The stylesheet asks for the file loader and the script for the text loader. The dev server keeps one module for the file.
+    for (const image of [imageFixtures.bun2, imageFixtures.bun, imageFixtures.bun2, imageFixtures.bun]) {
+      await dev.write("bun.png", image);
+      const url = await imageUrl();
+      // As a text module, the image is a "data:text/plain" url in the stylesheet.
+      expect(url.slice(0, 16)).not.toBe("data:text/plain;");
+      await dev.fetch(url).expectFile(image);
+    }
+  },
+});
 devTest("syntax error crash", {
   files: {
     "styles.css": `

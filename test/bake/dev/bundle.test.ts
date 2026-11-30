@@ -1114,6 +1114,903 @@ devTest("importing html file with text loader (#18154)", {
     await c.expectMessage("<div>hello world</div>");
   },
 });
+devTest("attribute loader survives a rebuild", {
+  files: {
+    "index.html": emptyHtmlFile({
+      styles: [],
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import text from "./data.json" with { type: "text" };
+      console.log(typeof text + " " + text);
+    `,
+    "data.json": `{"a":1}`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/", {});
+    await c.expectMessage(`string {"a":1}`);
+    await c.expectReload(async () => {
+      await dev.write("data.json", `{"a":2}`);
+    });
+    await c.expectMessage(`string {"a":2}`);
+  },
+});
+devTest("editing an html file imported with the text loader (#22533, #24893)", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+      body: "<p>root document</p>",
+    }),
+    "index.ts": `
+      import html from "./app.html" with { type: "text" };
+      console.log(html);
+    `,
+    "app.html": "<div>first</div>",
+  },
+  htmlFiles: ["index.html"],
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("<div>first</div>");
+
+    // A save used to bundle app.html with the html loader of its extension.
+    for (const text of ["<div>second</div>", "<div>third</div>"]) {
+      await c.expectReload(async () => {
+        await dev.write("app.html", text);
+      });
+      await c.expectMessage(text);
+      await dev.fetch("/").expect.toInclude("<p>root document</p>");
+    }
+  },
+});
+devTest("a saved file keeps the text loader that its imports ask for (#23299, #24893)", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import template from "./template.mustache" with { type: "text" };
+      import data from "./data.json" with { type: "text" };
+      import snippet from "./snippet.ts" with { type: "text" };
+      import styles from "./styles.css" with { type: "text" };
+      import { snippet as sameSnippet } from "./second-importer.ts";
+      console.log(template);
+      console.log(typeof data + ":" + data);
+      console.log(snippet);
+      console.log(styles);
+      console.log("second importer:" + (sameSnippet === snippet));
+      import("./lazy.ts", { with: { type: "text" } }).then(lazy => console.log("lazy:" + lazy.default));
+    `,
+    "second-importer.ts": `
+      import snippet from "./snippet.ts" with { type: "text" };
+      export { snippet };
+    `,
+    "template.mustache": "{{first}}",
+    "data.json": `{"version":1}`,
+    "snippet.ts": `console.log("snippet ran");`,
+    "styles.css": "body{color:red}",
+    "lazy.ts": `console.log("lazy ran");`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    // What index.ts logs for each file, in the order of its imports.
+    const logged = {
+      "template.mustache": "{{first}}",
+      "data.json": 'string:{"version":1}',
+      "snippet.ts": 'console.log("snippet ran");',
+      "styles.css": "body{color:red}",
+      "second-importer.ts": "second importer:true",
+      "lazy.ts": 'lazy:console.log("lazy ran");',
+    };
+    await c.expectMessage(...Object.values(logged));
+
+    // A save used to use the loader of the extension: an asset URL, an object, a module that runs, a stylesheet.
+    for (const [file, contents, message] of [
+      ["template.mustache", "{{second}}", "{{second}}"],
+      ["data.json", `{"version":2}`, 'string:{"version":2}'],
+      ["snippet.ts", `console.log("snippet ran again");`, 'console.log("snippet ran again");'],
+      ["styles.css", "body{color:blue}", "body{color:blue}"],
+      ["lazy.ts", `console.log("lazy ran again");`, 'lazy:console.log("lazy ran again");'],
+    ] as const) {
+      await c.expectReload(async () => {
+        await dev.write(file, contents);
+      });
+      logged[file] = message;
+      await c.expectMessage(...Object.values(logged));
+    }
+  },
+});
+devTest("a saved file keeps the json, file, js, ts or jsonc loader that its import asks for", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import config from "./config.txt" with { type: "json" };
+      import url from "./note.txt" with { type: "file" };
+      import { x } from "./app.txt" with { type: "js" };
+      import { n } from "./typed.js" with { type: "ts" };
+      import commented from "./commented.json" with { type: "jsonc" };
+      console.log("json:" + config.version);
+      console.log("file:" + /^\\/_bun\\/asset\\/.+\\.txt$/.test(url));
+      console.log("js:" + x);
+      console.log("ts:" + n);
+      console.log("jsonc:" + commented.version);
+    `,
+    "config.txt": `{"version":1}`,
+    "note.txt": `note 1`,
+    "app.txt": `export const x = 1;`,
+    "typed.js": `export const n: number = 1;`,
+    "commented.json": `// a comment\n{"version":1}`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    const logged = {
+      "config.txt": "json:1",
+      "note.txt": "file:true",
+      "app.txt": "js:1",
+      "typed.js": "ts:1",
+      "commented.json": "jsonc:1",
+    };
+    await c.expectMessage(...Object.values(logged));
+
+    // The second save of a file finds what the first save left in the graph.
+    for (const version of [2, 3]) {
+      for (const [file, contents, message] of [
+        ["config.txt", `{"version":${version}}`, "json:" + version],
+        ["note.txt", `note ${version}`, "file:true"],
+        ["app.txt", `export const x = ${version};`, "js:" + version],
+        ["typed.js", `export const n: number = ${version};`, "ts:" + version],
+        ["commented.json", `// a comment\n{"version":${version}}`, "jsonc:" + version],
+      ] as const) {
+        await c.expectReload(async () => {
+          await dev.write(file, contents, { dedent: false });
+        });
+        logged[file] = message;
+        await c.expectMessage(...Object.values(logged));
+      }
+    }
+  },
+});
+devTest("dropping an import attribute rebundles the file with its extension's loader", {
+  files: {
+    "index.html": emptyHtmlFile({
+      styles: [],
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import t from "./data.ts" with { type: "text" };
+      console.log("t:" + typeof t);
+    `,
+    "data.ts": `
+      export const x = 1;
+      console.log("data ran");
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("t:string");
+
+    // data.ts is cached as a text module; the importer no longer asks for that loader.
+    await c.expectReload(async () => {
+      await dev.write(
+        "index.ts",
+        `
+          import { x } from "./data.ts";
+          console.log("x:" + x);
+        `,
+      );
+    });
+    await c.expectMessage("data ran", "x:1");
+
+    await c.expectReload(async () => {
+      await dev.write(
+        "data.ts",
+        `
+          export const x = 2;
+          console.log("data ran");
+        `,
+      );
+    });
+    await c.expectMessage("data ran", "x:2");
+  },
+});
+devTest("an import that adds or changes its type gets the module of that type at once", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import data from "./data.json";
+      console.log(typeof data === "string" ? data : "object:" + data.version);
+    `,
+    "data.json": `{"version":1}`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("object:1");
+
+    const importer = (attribute: string) => `
+      import data from "./data.json"${attribute};
+      console.log(typeof data === "string" ? data : "object:" + data.version);
+    `;
+    let version = 1;
+    // Saves index.ts with `attribute` on its import, then saves data.json. `message` gives what index.ts logs.
+    const save = async (attribute: string, message: (version: number) => unknown) => {
+      await c.expectReload(async () => {
+        await dev.write("index.ts", importer(attribute));
+      });
+      // data.json was a cached module of the type that the import asked for before.
+      await c.expectMessage(message(version));
+      await c.expectReload(async () => {
+        await dev.write("data.json", `{"version":${++version}}`);
+      });
+      await c.expectMessage(message(version));
+    };
+    const asset = expect.stringMatching(/^\/_bun\/asset\/.+\.json$/);
+    await save(` with { type: "text" }`, version => `{"version":${version}}`);
+    await save(` with { type: "file" }`, () => asset);
+    await save("", version => "object:" + version);
+  },
+});
+devTest("an import that drops its type in the same batch as a save of the file", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import text from "./data.ts" with { type: "text" };
+      console.log("text:" + typeof text);
+    `,
+    "data.ts": `export const x = 1;`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("text:string");
+
+    // The graph still has the text loader for this import. The import record of this bundle has none.
+    await c.expectReload(async () => {
+      await using batch = await dev.batchChanges();
+      await dev.write("index.ts", `import { x } from "./data.ts"; console.log("x:" + x);`);
+      await dev.write("data.ts", `export const x = 2;`);
+    });
+    await c.expectMessage("x:2");
+
+    await c.expectReload(async () => {
+      await dev.write("data.ts", `export const x = 3;`);
+    });
+    await c.expectMessage("x:3");
+  },
+});
+devTest("a file that two importers ask for with two loaders is saved with the loader of its extension", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import "./a.ts";
+      import "./b.ts";
+    `,
+    // Each importer asks for the text of one file and for the module of the other file.
+    "a.ts": `
+      import text from "./one.ts" with { type: "text" };
+      import { two } from "./two.ts";
+      console.log("a:" + typeof text + ":" + two);
+    `,
+    "b.ts": `
+      import { one } from "./one.ts";
+      import text from "./two.ts" with { type: "text" };
+      console.log("b:" + one + ":" + typeof text);
+    `,
+    "one.ts": `export const one = 1;`,
+    "two.ts": `export const two = 1;`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    // The dev server keeps one module for each path, so only one importer of each file gets what it asks for.
+    await c.expectMessage(expect.anything(), expect.anything());
+
+    for (const version of [2, 3, 4]) {
+      await c.expectReload(async () => {
+        await using batch = await dev.batchChanges();
+        await dev.write("one.ts", `export const one = ${version};`);
+        await dev.write("two.ts", `export const two = ${version};`);
+      });
+      await c.expectMessage(`a:undefined:${version}`, `b:${version}:undefined`);
+    }
+  },
+});
+devTest("deleting and restoring a file imported with a type", {
+  skip: [
+    "win32", // unlinkSync is having weird behavior
+  ],
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import text from "./data.json" with { type: "text" };
+      console.log(typeof text + " " + text);
+    `,
+    "data.json": `{"a":1}`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(`string {"a":1}`);
+
+    await dev.delete("data.json", {
+      errors: ['index.ts:1:18: error: Could not resolve: "./data.json"'],
+    });
+    await c.expectReload(async () => {
+      await dev.write("data.json", `{"a":2}`);
+    });
+    await c.expectMessage(`string {"a":2}`);
+  },
+});
+devTest("deleting a file imported by a module loaded through an import attribute", {
+  skip: [
+    "win32", // unlinkSync is having weird behavior
+  ],
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import "./app.txt" with { type: "js" };
+    `,
+    "app.txt": `
+      import { value } from "./other";
+      console.log(value);
+    `,
+    "other.ts": `
+      export const value = 123;
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(123);
+
+    // app.txt is bundled again as the importer: only with the js loader is its import reported.
+    await dev.delete("other.ts", {
+      errors: ['app.txt:1:23: error: Could not resolve: "./other"'],
+    });
+    // The repair bundles the failed app.txt again, with the js loader too.
+    await c.expectReload(async () => {
+      await dev.write("other.ts", `export const value = 456;`);
+    });
+    await c.expectMessage(456);
+  },
+});
+devTest("a chain and a cycle of imports with a type", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import { text } from "./chain.txt" with { type: "js" };
+      import { a } from "./a.txt" with { type: "js" };
+      console.log("chain:" + text);
+      console.log("cycle:" + a());
+    `,
+    "chain.txt": `
+      import text from "./data.json" with { type: "text" };
+      export { text };
+    `,
+    "data.json": `{"version":1}`,
+    "a.txt": `
+      import { b } from "./b.txt" with { type: "js" };
+      export const a = () => "a1" + b();
+      export const tail = () => "!";
+    `,
+    "b.txt": `
+      import { tail } from "./a.txt" with { type: "js" };
+      export const b = () => "b1" + tail();
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage('chain:{"version":1}', "cycle:a1b1!");
+
+    // The save of data.json bundles its importer chain.txt again by path.
+    await c.expectReload(async () => {
+      await dev.write("data.json", `{"version":2}`);
+    });
+    await c.expectMessage('chain:{"version":2}', "cycle:a1b1!");
+
+    // Each file of the cycle is the only importer of the other one.
+    await c.expectReload(async () => {
+      await using batch = await dev.batchChanges();
+      await dev.write(
+        "a.txt",
+        `
+          import { b } from "./b.txt" with { type: "js" };
+          export const a = () => "a2" + b();
+          export const tail = () => "!";
+        `,
+      );
+      await dev.write(
+        "b.txt",
+        `
+          import { tail } from "./a.txt" with { type: "js" };
+          export const b = () => "b2" + tail();
+        `,
+      );
+    });
+    await c.expectMessage('chain:{"version":2}', "cycle:a2b2!");
+  },
+});
+devTest("a saved file keeps its type when an onResolve plugin takes entry points", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    // A file that is bundled again by its path is an entry point for the plugin.
+    "plugin.ts": `
+      export default {
+        name: "resolve-entry-points",
+        setup(build) {
+          build.onResolve({ filter: /\\.(txt|html)$/ }, args => (args.importer ? undefined : { path: args.path }));
+        },
+      };
+    `,
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import { x } from "./app.txt" with { type: "js" };
+      import html from "./app.html" with { type: "text" };
+      console.log("x:" + x + " " + html);
+    `,
+    "app.txt": `export const x = 1;`,
+    "app.html": "<div>first</div>",
+  },
+  htmlFiles: ["index.html"],
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("x:1 <div>first</div>");
+
+    await c.expectReload(async () => {
+      await dev.write("app.txt", `export const x = 2;`);
+    });
+    await c.expectMessage("x:2 <div>first</div>");
+    await c.expectReload(async () => {
+      await dev.write("app.html", "<div>second</div>");
+    });
+    await c.expectMessage("x:2 <div>second</div>");
+  },
+});
+devTest("a file that an onLoad plugin stops loading is saved with the loader of its extension", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "plugin.ts": `
+      export default {
+        name: "loads-marked-files",
+        setup(build) {
+          build.onLoad({ filter: /comp\\.ts$/ }, async args => {
+            const contents = await Bun.file(args.path).text();
+            if (!contents.includes("@strip")) return undefined;
+            return { contents: contents.replace(": string", ""), loader: "js" };
+          });
+        },
+      };
+    `,
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import { label } from "./comp.ts";
+      console.log(label);
+    `,
+    "comp.ts": `
+      // @strip
+      export const label: string = "one";
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("one");
+
+    // The plugin declines this save. The js loader that it chose before must not parse the TypeScript.
+    await c.expectReload(async () => {
+      await dev.write("comp.ts", `export const label: string = "two";`);
+    });
+    await c.expectMessage("two");
+  },
+});
+// Counts the bundles of each file for the server graph, and gives note.txt the js loader.
+const countBundles = `
+  import { basename } from "node:path";
+  export default [
+    {
+      name: "count-bundles",
+      setup(build) {
+        build.onLoad({ filter: /(data[.]json|note[.]txt)$/ }, async args => {
+          const bundles = (globalThis.bundles ??= {});
+          const file = basename(args.path);
+          bundles[file] = (bundles[file] ?? 0) + 1;
+          if (file === "note.txt") return { contents: "export default " + (await Bun.file(args.path).text()), loader: "js" };
+        });
+      },
+    },
+  ];
+`;
+devTest("an import bundles a cached file again only when it asks for another loader", {
+  framework: minimalFramework,
+  pluginFile: countBundles,
+  files: {
+    "data.json": `{"version":1}`,
+    "note.txt": `"note"`,
+    "routes/index.ts": `
+      import data from "../data.json" with { type: "text" };
+      import note from "../note.txt";
+      export default function () {
+        return Response.json({ data: typeof data, note, bundles: globalThis.bundles });
+      }
+    `,
+  },
+  async test(dev) {
+    const page = (attribute: string, marker: string) => `
+      import data from "../data.json"${attribute};
+      import note from "../note.txt";
+      export default function () {
+        return Response.json({ data: typeof data, note, bundles: globalThis.bundles }); // ${marker}
+      }
+    `;
+    const text = ` with { type: "text" }`;
+    // What the page answers after `data.json` was bundled `bundles` times.
+    const answer = async () => await dev.fetch("/").json();
+    const expected = (data: string, bundles: number) => ({
+      data,
+      note: "note",
+      bundles: { "data.json": bundles, "note.txt": 1 },
+    });
+    expect(await answer()).toEqual(expected("string", 1));
+
+    // The import asks for what it asked for before. The loader that the plugin gave note.txt is not a request.
+    await dev.write("routes/index.ts", page(text, "saved"));
+    expect(await answer()).toEqual(expected("string", 1));
+
+    await dev.write("routes/index.ts", page("", "no type"));
+    expect(await answer()).toEqual(expected("object", 2));
+    await dev.write("routes/index.ts", page("", "saved"));
+    expect(await answer()).toEqual(expected("object", 2));
+
+    await dev.write("routes/index.ts", page(text, "text"));
+    expect(await answer()).toEqual(expected("string", 3));
+    await dev.write("data.json", `{"version":2}`);
+    expect(await answer()).toEqual(expected("string", 4));
+  },
+});
+devTest("editing a server file imported with a loader other than its extension's keeps that loader", {
+  framework: minimalFramework,
+  files: {
+    "message.txt": `export const message = "first";`,
+    "template.json": `{"version":1}`,
+    "routes/index.ts": `
+      import { message } from '../message.txt' with { type: 'js' };
+      import template from '../template.json' with { type: 'text' };
+      export default function (req, meta) {
+        return new Response(message + " " + template);
+      }
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals('first {"version":1}');
+    // A save used to use the text loader, which has no "message" export, and the json loader.
+    await dev.write("message.txt", `export const message = "second";`);
+    await dev.fetch("/").equals('second {"version":1}');
+    await dev.write("template.json", `{"version":2}`);
+    await dev.fetch("/").equals('second {"version":2}');
+    await dev.write("message.txt", `export const message = "third";`);
+    await dev.write("template.json", `{"version":3}`);
+    await dev.fetch("/").equals('third {"version":3}');
+  },
+});
+devTest("saving a server file imported with the text loader does not run it", {
+  framework: minimalFramework,
+  files: {
+    "snippet.ts": `globalThis.snippetRan = true;`,
+    "routes/index.ts": `
+      import snippet from '../snippet.ts' with { type: 'text' };
+      export default function (req, meta) {
+        return Response.json({ snippet: typeof snippet, ran: globalThis.snippetRan === true });
+      }
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals({ snippet: "string", ran: false });
+    // A save used to bundle snippet.ts with the ts loader of its extension, and the server ran it.
+    await dev.write("snippet.ts", `globalThis.snippetRan = true; // saved`);
+    await dev.fetch("/").equals({ snippet: "string", ran: false });
+  },
+});
+devTest("a file whose first bundle fails is still rebundled with the loader its import chose", {
+  framework: minimalFramework,
+  files: {
+    "message.txt": `export const message = ;`,
+    "routes/index.ts": `
+      import { message } from '../message.txt' with { type: 'js' };
+      export default function (req, meta) {
+        return new Response(message);
+      }
+    `,
+  },
+  async test(dev) {
+    expect((await dev.fetch("/")).status).toBe(500);
+    // The failed attempt is the only bundle of message.txt so far.
+    await dev.write("message.txt", `export const message = "first";`);
+    await dev.fetch("/").equals("first");
+    await dev.write("message.txt", `export const message = "second";`);
+    await dev.fetch("/").equals("second");
+  },
+});
+devTest("saving files that the SSR graph imports with the text loader", {
+  framework: { ...minimalFramework, serverComponents: separateSSRGraph },
+  files: {
+    "snippet.ts": `globalThis.snippetRan = true;`,
+    "shared.ts": `export const shared = "one";`,
+    "ssr.ts": `
+      import snippet from './snippet.ts' with { type: 'text' };
+      import sharedText from './shared.ts' with { type: 'text' };
+      export const kinds = () => ({
+        snippet: typeof snippet,
+        shared: typeof sharedText,
+        ran: globalThis.snippetRan === true,
+      });
+    `,
+    "routes/index.ts": `
+      import { shared } from '../shared';
+      export default function (req, meta) {
+        return new Response("index " + shared);
+      }
+    `,
+    "routes/other.ts": `
+      import { kinds } from '../ssr.ts' with { bunBakeGraph: 'ssr' };
+      export default function (req, meta) {
+        return Response.json(kinds());
+      }
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("index one");
+    await dev.fetch("/other").equals({ snippet: "string", shared: "string", ran: false });
+
+    // Only the SSR graph bundles snippet.ts. A save used to bundle it with the ts loader, and the server ran it.
+    await dev.write("snippet.ts", `globalThis.snippetRan = true; // saved`);
+    await dev.fetch("/other").equals({ snippet: "string", shared: "string", ran: false });
+
+    // The server graph imports shared.ts as a module and the SSR graph imports it as text.
+    // The dev server keeps one file for the two graphs, so a save takes the loader of the extension.
+    await dev.write("shared.ts", `export const shared = "two";`);
+    await dev.fetch("/").equals("index two");
+  },
+});
+devTest("a file that the browser imports as text and the server as a module keeps both loaders on a save", {
+  framework: {
+    fileSystemRouterTypes: [
+      { root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts", clientEntryPoint: "./client.ts" },
+    ],
+  },
+  files: {
+    "shared.ts": `export const x = 1;`,
+    "client.ts": `
+      import text from "./shared.ts" with { type: "text" };
+      console.log(text);
+    `,
+    "server.ts": `
+      export function render(req, meta) {
+        const scripts = meta.modules.map(src => '<script type="module" src="' + src + '"></script>').join("");
+        const body = "<p>" + meta.pageModule.default() + "</p>" + scripts;
+        return new Response("<!DOCTYPE html><html><body>" + body + "</body></html>", {
+          headers: { "Content-Type": "text/html" },
+        });
+      }
+    `,
+    "routes/index.ts": `
+      import { x } from "../shared.ts";
+      export default () => "x:" + x;
+    `,
+    "routes/second.ts": `
+      import { x } from "../shared.ts";
+      export default () => "x:" + x;
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").expect.toInclude("<p>x:1</p>");
+    await dev.write("shared.ts", `export const x = 2;`);
+    // The browser bundle of a route is built on its first request, so /second shows the browser graph after the save.
+    await dev.fetch("/second").expect.toInclude("<p>x:2</p>");
+    await using c = await dev.client("/second");
+    await c.expectMessage("export const x = 2;");
+  },
+});
+devTest("a framework route that another route imports as text is still bundled as the route", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      export default function (req, meta) {
+        return new Response("first");
+      }
+    `,
+    "routes/early.ts": `
+      import source from './index.ts' with { type: 'text' };
+      export default function (req, meta) {
+        return new Response(typeof source);
+      }
+    `,
+    "routes/late.ts": `
+      export default function (req, meta) {
+        return new Response("no import yet");
+      }
+    `,
+  },
+  async test(dev) {
+    const page = (text: string) => `
+      export default function (req, meta) {
+        return new Response("${text}");
+      }
+    `;
+    // /early bundles routes/index.ts as a text module before the route of routes/index.ts is requested.
+    await dev.fetch("/early").equals("string");
+    await dev.write("routes/index.ts", page("second"));
+    await dev.fetch("/").equals("second");
+
+    // An import that asks for the text of a bundled route gets the module of the route.
+    await dev.write(
+      "routes/late.ts",
+      `
+        import source from './index.ts' with { type: 'text' };
+        export default function (req, meta) {
+          return new Response(typeof source);
+        }
+      `,
+    );
+    await dev.fetch("/late").equals("function");
+    await dev.fetch("/").equals("second");
+    await dev.write("routes/index.ts", page("third"));
+    await dev.fetch("/").equals("third");
+  },
+});
+devTest("a page and a client entry point that client code imports as text are still bundled as modules after a save", {
+  framework: {
+    fileSystemRouterTypes: [
+      {
+        root: "routes",
+        style: "nextjs-pages",
+        serverEntryPoint: "./server.ts",
+        clientEntryPoint: "./client.ts",
+        clientPages: true,
+      },
+    ],
+  },
+  files: {
+    "server.ts": `
+      export function render(request, meta) {
+        return new Response(meta.modules.join(" "));
+      }
+    `,
+    "client.ts": `
+      import { route } from "bun:bake/client";
+      import other from "./routes/other.ts" with { type: "text" };
+      const entry: string = "client entry, first";
+      console.log(entry, other, route);
+    `,
+    "routes/index.ts": `
+      import entry from "../client.ts" with { type: "text" };
+      const page: string = "index page";
+      export default () => page + entry;
+    `,
+    "routes/other.ts": `
+      const page: string = "other page, first";
+      export default () => page;
+    `,
+  },
+  async test(dev) {
+    // The browser bundle of a route. The server entry point answers with the url of that bundle.
+    const bundle = async (route: string) => {
+      const [url] = (await (await dev.fetch(route)).text()).split(" ");
+      return await (await dev.fetch(url)).text();
+    };
+    // The route / bundles routes/other.ts as a text module before the route /other is requested.
+    expect(await bundle("/")).toContain("page: string");
+
+    await dev.write(
+      "routes/other.ts",
+      `
+        const page: string = "other page, second";
+        export default () => page;
+      `,
+    );
+    await dev.patch("client.ts", { find: "client entry, first", replace: "client entry, second" });
+    // As modules, the two files lose their type annotations.
+    const saved = await bundle("/other");
+    expect(saved).toContain("other page, second");
+    expect(saved).toContain("client entry, second");
+    expect(saved).not.toContain("page: string");
+    expect(saved).not.toContain("entry: string");
+  },
+});
+devTest("a client component that browser code imports as text stays a component after a save", {
+  framework: {
+    fileSystemRouterTypes: [{ ...minimalFramework.fileSystemRouterTypes![0], clientEntryPoint: "./client.ts" }],
+    serverComponents: oneServerGraph,
+  },
+  files: {
+    "client.ts": `import "bun:bake/client";`,
+    "Comp.ts": `
+      "use client";
+      import note from "./note.txt";
+      export function Button() { return note; }
+    `,
+    "note.txt": `first note`,
+    "routes/index.ts": `
+      import * as Comp from "../Comp";
+      export default function (req, meta) {
+        return Response.json({ button: typeof Comp.Button, modules: meta.modules });
+      }
+    `,
+  },
+  async test(dev) {
+    // The module of Comp.ts in the browser bundle of the route.
+    const component = async () => {
+      const page = await dev.fetch("/").json();
+      const script = await dev.fetch(page.modules[0]).text();
+      const start = script.indexOf('"Comp.ts":');
+      return script.slice(start, script.indexOf("\n  },", start));
+    };
+    // As a module, Comp.ts reads its import of note.txt. As text, it has the source of that import.
+    expect(await component()).toContain("hmr.imports");
+
+    // The only import of Comp.ts in the browser graph asks for its text.
+    await dev.write(
+      "client.ts",
+      `
+        import "bun:bake/client";
+        import source from "./Comp.ts" with { type: "text" };
+        console.log(typeof source);
+      `,
+    );
+    expect(await component()).toContain("hmr.imports");
+    // The save of a file that Comp.ts imports bundles Comp.ts again by its path.
+    await dev.write("note.txt", `second note`);
+    expect(await component()).toContain("hmr.imports");
+  },
+});
+devTest("an html route that client code also imports as text is still bundled as the route", {
+  files: {
+    "main.html": emptyHtmlFile({ scripts: ["main.ts"] }),
+    "main.ts": `
+      import about from "./about.html" with { type: "text" };
+      console.log(typeof about);
+    `,
+    "about.html": emptyHtmlFile({ body: "<p>about, first</p>" }),
+  },
+  async test(dev) {
+    // /main bundles about.html as a text module before the route of about.html is requested.
+    await dev.fetch("/main").expect.toInclude("<script");
+    await dev.fetch("/about").expect.toInclude("<p>about, first</p>");
+
+    await dev.write("about.html", emptyHtmlFile({ body: "<p>about, second</p>" }));
+    await dev.fetch("/about").expect.toInclude("<p>about, second</p>");
+  },
+});
+devTest("a route file that a script imports as text is bundled as the route when its script is deleted", {
+  skip: [
+    "win32", // unlinkSync is having weird behavior
+  ],
+  files: {
+    "bun.app.ts": `
+      import main from "./main.html";
+      import about from "./about.htm" with { type: "html" };
+      export default {
+        static: { "/main": main, "/about": about },
+        fetch() {
+          return new Response("Not Found", { status: 404 });
+        },
+      };
+    `,
+    "main.html": emptyHtmlFile({ scripts: ["main.ts"] }),
+    "main.ts": `
+      import about from "./about.htm" with { type: "text" };
+      console.log(typeof about);
+    `,
+    "about.htm": emptyHtmlFile({ scripts: ["about.ts"], body: "<p>about</p>" }),
+    "about.ts": `console.log("about");`,
+  },
+  htmlFiles: [],
+  async test(dev) {
+    await dev.fetch("/about").expect.toInclude("<p>about</p>");
+    // main.ts asks for about.htm as text after the route bundled it as html.
+    await dev.fetch("/main").expect.toInclude("<script");
+
+    // about.htm is bundled again to report its missing script: as the html of its route, not as the text that main.ts asks for.
+    await dev.delete("about.ts", { errors: null });
+    expect((await dev.fetch("/about")).status).toBe(500);
+  },
+});
 devTest("importing bun on the client", {
   files: {
     "index.html": emptyHtmlFile({

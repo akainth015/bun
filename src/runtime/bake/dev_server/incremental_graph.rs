@@ -46,6 +46,12 @@ pub(crate) struct InsertEmptyResult<const SIDE: bake::Side> {
 /// `bun.GenericIndex(u32, Edge)`.
 pub(crate) enum EdgeMarker {}
 pub(crate) type EdgeIndex = bun_core::GenericIndex<u32, EdgeMarker>;
+pub(crate) type EdgeIndexOptional = bun_core::GenericIndexOptional<u32, EdgeMarker>;
+
+#[inline]
+fn optional(edge: Option<EdgeIndex>) -> EdgeIndexOptional {
+    edge.map_or(EdgeIndexOptional::NONE, EdgeIndex::to_optional)
+}
 
 /// One edge in the import graph. `File` objects act as nodes in a directional
 /// many-to-many graph, where edges represent the imports between modules. A
@@ -59,13 +65,16 @@ pub(crate) struct Edge<const SIDE: bake::Side> {
     /// The file the import statement references.
     pub(crate) imported: FileIndex<SIDE>,
     /// Next edge in the "imports" linked list for the `dependency` file.
-    pub(crate) next_import: Option<EdgeIndex>,
+    pub(crate) next_import: EdgeIndexOptional,
     /// Next edge in the "dependencies" linked list for the `imported` file.
-    pub(crate) next_dependency: Option<EdgeIndex>,
+    pub(crate) next_dependency: EdgeIndexOptional,
     /// Previous edge in the "dependencies" linked list for the `imported` file.
     /// Enables O(1) removal from the middle of the list.
-    pub(crate) prev_dependency: Option<EdgeIndex>,
+    pub(crate) prev_dependency: EdgeIndexOptional,
 }
+
+const _: () = assert!(core::mem::size_of::<Edge<{ Side::Client }>>() == 20);
+const _: () = assert!(core::mem::size_of::<File>() == 56);
 
 /// Heads of one file's two edge linked lists.
 #[derive(Copy, Clone, Default)]
@@ -476,17 +485,17 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
     /// `next_dependency` (and vice versa). Does NOT touch the import list.
     fn disconnect_edge_from_dependency_list(&mut self, edge_index: EdgeIndex) {
         let edge = self.edges[edge_index.get() as usize];
-        if let Some(prev) = edge.prev_dependency {
+        if let Some(prev) = edge.prev_dependency.unwrap() {
             self.edges[prev.get() as usize].next_dependency = edge.next_dependency;
-            if let Some(next) = edge.next_dependency {
+            if let Some(next) = edge.next_dependency.unwrap() {
                 self.edges[next.get() as usize].prev_dependency = edge.prev_dependency;
             }
         } else {
             // No prev → must be the head of the `imported` file's dependency list.
             let first_dep = &mut self.edge_lists[edge.imported.get() as usize].first_dep;
             debug_assert_eq!(*first_dep, Some(edge_index));
-            if let Some(next) = edge.next_dependency {
-                self.edges[next.get() as usize].prev_dependency = None;
+            if let Some(next) = edge.next_dependency.unwrap() {
+                self.edges[next.get() as usize].prev_dependency = EdgeIndexOptional::NONE;
                 *first_dep = Some(next);
             } else {
                 *first_dep = None;
@@ -505,7 +514,7 @@ impl DevServer {
         let mut it = lists.first_import.take();
         while let Some(edge_index) = it {
             let dep = graph.edges[edge_index.get() as usize];
-            it = dep.next_import;
+            it = dep.next_import.unwrap();
             debug_assert_eq!(dep.dependency.get(), file_index.get());
             graph.disconnect_edge_from_dependency_list(edge_index);
             graph.free_edge(edge_index);
@@ -790,7 +799,7 @@ impl Graphs {
             let mut it = graph.edge_lists[file_index.get() as usize].first_import;
             while let Some(edge_index) = it {
                 let dep = graph.edges[edge_index.get() as usize];
-                it = dep.next_import;
+                it = dep.next_import.unwrap();
                 debug_assert_eq!(dep.dependency.get(), file_index.get());
                 quick_lookup.put_no_clobber(
                     dep.imported,
@@ -1020,20 +1029,20 @@ impl Graphs {
             }
             gop.value_ptr.seen = true;
             let ei = gop.value_ptr.edge_index;
-            graph.edges[ei.get() as usize].next_import = *new_imports;
+            graph.edges[ei.get() as usize].next_import = optional(*new_imports);
             *new_imports = Some(ei);
         } else {
             // A new edge is needed to represent the dependency and import.
             let first_dep = graph.edge_lists[imported_file_index.get() as usize].first_dep;
             let edge = graph.new_edge(Edge {
-                next_import: *new_imports,
-                next_dependency: first_dep,
-                prev_dependency: None,
+                next_import: optional(*new_imports),
+                next_dependency: optional(first_dep),
+                prev_dependency: EdgeIndexOptional::NONE,
                 imported: imported_file_index,
                 dependency: file_index,
             })?;
             if let Some(dep) = first_dep {
-                graph.edges[dep.get() as usize].prev_dependency = Some(edge);
+                graph.edges[dep.get() as usize].prev_dependency = edge.to_optional();
             }
             *new_imports = Some(edge);
             graph.edge_lists[imported_file_index.get() as usize].first_dep = Some(edge);
@@ -1137,7 +1146,7 @@ impl Graphs {
         let mut it = graph.edge_lists[file_index.get() as usize].first_dep;
         while let Some(dep_index) = it {
             let edge = self.as_mut().edges[dep_index.get() as usize];
-            it = edge.next_dependency;
+            it = edge.next_dependency.unwrap();
             self.trace_dependencies(edge.dependency, gts, goal, file_index)?;
         }
         Ok(())
@@ -1241,7 +1250,7 @@ impl Graphs {
         let mut it = self.as_mut().edge_lists[file_index.get() as usize].first_import;
         while let Some(dep_index) = it {
             let edge = self.as_mut().edges[dep_index.get() as usize];
-            it = edge.next_import;
+            it = edge.next_import.unwrap();
             self.trace_imports(edge.imported, gts, goal)?;
         }
         Ok(())
@@ -1593,7 +1602,7 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
         let mut it = self.edge_lists[index.get() as usize].first_import.take();
         while let Some(edge_index) = it {
             let dep = self.edges[edge_index.get() as usize];
-            it = dep.next_import;
+            it = dep.next_import.unwrap();
             debug_assert_eq!(dep.dependency.get(), index.get());
             self.disconnect_edge_from_dependency_list(edge_index);
             self.free_edge(edge_index);
@@ -1603,7 +1612,7 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
         let mut it = self.edge_lists[index.get() as usize].first_dep;
         while let Some(edge_index) = it {
             let dep = self.edges[edge_index.get() as usize];
-            it = dep.next_dependency;
+            it = dep.next_dependency.unwrap();
             debug_assert_eq!(dep.imported.get(), index.get());
             let key = &self.bundled_files.keys()[dep.dependency.get() as usize];
             let file = &self.bundled_files.values()[dep.dependency.get() as usize];
@@ -1696,7 +1705,7 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
                                 let k = &self.bundled_files.keys()[dep.get() as usize];
                                 entry_points.append_css(k)?;
                             }
-                            it = entry.next_dependency;
+                            it = entry.next_dependency.unwrap();
                         }
                     }
                     Content::Asset(_) => {
@@ -1714,7 +1723,7 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
                             } else {
                                 self.append_client_entry_point(entry_points, dep.get() as usize)?;
                             }
-                            it = entry.next_dependency;
+                            it = entry.next_dependency.unwrap();
                         }
                         self.append_client_entry_point(entry_points, index)?;
                     }

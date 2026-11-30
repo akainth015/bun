@@ -192,6 +192,31 @@ bun_core::declare_scope!(scan_counter, visible);
 /// Dedups by module key during a single `on_parse_task_complete` pass.
 pub(crate) type ResolveQueue<'a> = ModuleMap<Box<ParseTask<'a>>>;
 
+/// The loader that an import of a file with `path_loader` gets. `importer` is the loader of the file with the import.
+fn loader_of_import(
+    importer: bun_ast::Loader,
+    import_record: &bun_ast::ImportRecord,
+    path_loader: bun_ast::Loader,
+) -> bun_ast::Loader {
+    use bun_ast::Loader;
+    let resolved_loader = import_record.loader.unwrap_or(path_loader);
+    // When an HTML file references a URL asset (e.g. <link rel="manifest" href="./manifest.json" />),
+    // the file must be copied to the output directory as-is. If the resolved loader would
+    // parse/transform the file (e.g. .json, .toml) rather than copy it, force the .file loader
+    // so that `shouldCopyForBundling()` returns true and the asset is emitted.
+    // Only do this for HTML sources — CSS url() imports should retain their original behavior.
+    if importer == Loader::Html
+        && import_record.kind == bun_ast::ImportKind::Url
+        && !resolved_loader.should_copy_for_bundling()
+        && !resolved_loader.is_javascript_like()
+        && !resolved_loader.is_css()
+        && resolved_loader != Loader::Html
+    {
+        return Loader::File;
+    }
+    resolved_loader
+}
+
 /// The key loader of a record's module (see `ModuleMap`).
 fn import_record_key_loader(
     import_record: &mut bun_ast::ImportRecord,
@@ -464,7 +489,7 @@ pub mod bv2_impl {
             Code(std::borrow::Cow<'static, [u8]>),
         }
 
-        /// `EntryPointList` flags.
+        /// `EntryPoint` flags.
         #[repr(transparent)]
         #[derive(Copy, Clone, Default, Eq, PartialEq)]
         pub struct EntryPointFlags(pub u8);
@@ -498,18 +523,15 @@ pub mod bv2_impl {
             }
         }
 
-        /// TYPE_ONLY moved down; bundler
-        /// reads `.set` (count/keys/values) in `enqueue_entry_points_dev_server`.
-        #[derive(Default)]
-        pub struct EntryPointList {
-            pub set: bun_collections::StringArrayHashMap<EntryPointFlags>,
-        }
-        impl EntryPointList {
-            pub fn empty() -> Self {
-                Self {
-                    set: bun_collections::StringArrayHashMap::new(),
-                }
-            }
+        /// A file that the dev server asks for by its path. A loader is what the imports of the
+        /// file ask for in that graph, when it is not the loader of the path: see
+        /// `BundleV2::requested_file_loader`. The SSR graph takes `server_loader` too.
+        #[derive(Copy, Clone)]
+        pub struct EntryPoint<'a> {
+            pub abs_path: &'a [u8],
+            pub flags: EntryPointFlags,
+            pub client_loader: Option<bun_ast::Loader>,
+            pub server_loader: Option<bun_ast::Loader>,
         }
 
         /// TYPE_ONLY subset of the `Framework` fields
@@ -2514,7 +2536,8 @@ pub mod bv2_impl {
             Ok(())
         }
 
-        /// The dev server passes `Loader::Html` for the html file of a route: its extension need not be `.html`.
+        /// The dev server passes `Loader::Html` for the html file of a route, whose extension need not be `.html`, and
+        /// the loader that the imports of a file ask for: see `ImportRecordFlags::ASKS_FOR_LOADER`.
         fn requested_file_loader(&self, path: &Fs::Path<'_>, loader: Option<Loader>) -> Loader {
             loader.unwrap_or_else(|| {
                 path.loader(&self.transpiler.options.loaders)
@@ -3019,22 +3042,29 @@ pub mod bv2_impl {
 
         pub(crate) fn enqueue_entry_points_dev_server(
             &mut self,
-            files: &bake_types::EntryPointList,
+            files: &[bake_types::EntryPoint<'_>],
             css_data: &mut ArrayHashMap<Index, CssEntryPointMeta>,
         ) -> Result<(), Error> {
             self.enqueue_entry_points_common()?;
             debug_assert!(self.dev_server.is_some());
 
-            let num_entry_points = files.set.count();
+            let num_entry_points = files.len();
             self.graph.entry_points.reserve(num_entry_points);
             self.graph
                 .input_files
                 .ensure_unused_capacity(num_entry_points)?;
 
-            debug_assert_eq!(files.set.keys().len(), files.set.values().len());
-            for (abs_path, flags) in files.set.keys().iter().zip(files.set.values().iter()) {
+            for entry in files {
+                let (abs_path, flags) = (entry.abs_path, entry.flags);
                 let server_target = self.transpiler.options.target;
-                let client_loader = flags.html().then_some(Loader::Html);
+                // A stylesheet is one by its content, like the html file of a route.
+                let client_loader = if flags.html() {
+                    Some(Loader::Html)
+                } else if flags.css() {
+                    Some(Loader::Css)
+                } else {
+                    entry.client_loader
+                };
 
                 struct TargetCheck {
                     should_dispatch: bool,
@@ -3050,12 +3080,12 @@ pub mod bv2_impl {
                     TargetCheck {
                         should_dispatch: flags.server(),
                         target: server_target,
-                        loader: None,
+                        loader: entry.server_loader,
                     },
                     TargetCheck {
                         should_dispatch: flags.ssr(),
                         target: Target::ServerComponentsSsr,
-                        loader: None,
+                        loader: entry.server_loader,
                     },
                 ];
 
@@ -3134,7 +3164,7 @@ pub mod bv2_impl {
                         &resolved,
                         true,
                         self.transpiler.options.target,
-                        None,
+                        entry.server_loader,
                     )?;
                 }
                 if flags.ssr() {
@@ -3142,7 +3172,7 @@ pub mod bv2_impl {
                         &resolved,
                         true,
                         Target::ServerComponentsSsr,
-                        None,
+                        entry.server_loader,
                     )?;
                 }
             }
@@ -4865,7 +4895,7 @@ pub mod bv2_impl {
         /// Dev Server uses this instead to run a subset of the transpiler, and to run it asynchronously.
         pub fn start_from_bake_dev_server(
             &mut self,
-            bake_entry_points: &bake_types::EntryPointList,
+            bake_entry_points: &[bake_types::EntryPoint<'_>],
         ) -> Result<DevServerInput, Error> {
             self.unique_key = generate_unique_key();
 
@@ -6145,6 +6175,25 @@ pub mod bv2_impl {
                     continue;
                 }
 
+                // The dev server keeps this with the import: a later bundle of the file has no import record.
+                let mut request = None;
+                if for_dev_server
+                    && (import_record.loader.is_some()
+                        || (loader == Loader::Html && import_record.kind == ImportKind::Url))
+                {
+                    let path_loader = path
+                        .loader(&self.transpiler_for_target(target).options.loaders)
+                        .unwrap_or(Loader::File);
+                    let asked = super::loader_of_import(loader, import_record, path_loader);
+                    if asked != path_loader {
+                        import_record.loader = Some(asked);
+                        import_record
+                            .flags
+                            .insert(bun_ast::ImportRecordFlags::ASKS_FOR_LOADER);
+                        request = Some(asked);
+                    }
+                }
+
                 let mut html_import = HtmlImport::No;
                 if let Some(dev_server) = self.dev_server_handle() {
                     'brk: {
@@ -6183,7 +6232,12 @@ pub mod bv2_impl {
 
                         // An onResolve callback can name a module that the watcher never reports: the cache cannot tell when it is stale.
                         if !matches!(ctx.plugin_answer, PluginAnswer::Path(_))
-                            && let Some(entry) = dev_server.is_file_cached(path.text, bake_graph)
+                            && let Some(entry) = dev_server.is_file_cached(
+                                path.text,
+                                bake_graph,
+                                source.path.key_for_incremental_graph(),
+                                request,
+                            )
                         {
                             let rel = bun_paths::Path::relative(
                                 Fs::FileSystem::get().top_level_dir(),
@@ -6231,24 +6285,8 @@ pub mod bv2_impl {
                 let path_loader = path
                     .loader(&self.transpiler_for_target(target).options.loaders)
                     .unwrap_or(Loader::File);
-                let import_record_loader = 'brk: {
-                    let resolved_loader = import_record.loader.unwrap_or(path_loader);
-                    // When an HTML file references a URL asset (e.g. <link rel="manifest" href="./manifest.json" />),
-                    // the file must be copied to the output directory as-is. If the resolved loader would
-                    // parse/transform the file (e.g. .json, .toml) rather than copy it, force the .file loader
-                    // so that `shouldCopyForBundling()` returns true and the asset is emitted.
-                    // Only do this for HTML sources — CSS url() imports should retain their original behavior.
-                    if loader == Loader::Html
-                        && import_record.kind == ImportKind::Url
-                        && !resolved_loader.should_copy_for_bundling()
-                        && !resolved_loader.is_javascript_like()
-                        && !resolved_loader.is_css()
-                        && resolved_loader != Loader::Html
-                    {
-                        break 'brk Loader::File;
-                    }
-                    break 'brk resolved_loader;
-                };
+                let import_record_loader =
+                    super::loader_of_import(loader, import_record, path_loader);
                 import_record.loader = Some(import_record_loader);
 
                 if import_record_loader == Loader::Html

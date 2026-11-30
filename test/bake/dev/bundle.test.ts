@@ -1346,6 +1346,40 @@ devTest("an import that adds or changes its type gets the module of that type at
     await save("", version => "object:" + version);
   },
 });
+devTest("an import that drops its type when the other import of the file has none", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `import "./a.ts";`,
+    // The import of a.ts resolves first, so data.json is a text module for b.ts too.
+    "a.ts": `
+      import data from "./data.json" with { type: "text" };
+      import "./b.ts";
+      console.log("a:" + typeof data);
+    `,
+    "b.ts": `
+      import data from "./data.json";
+      console.log("b:" + typeof data);
+    `,
+    "data.json": `{"version":1}`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("b:string", "a:string");
+
+    // No import asks for the text loader any more.
+    await c.expectReload(async () => {
+      await dev.write(
+        "a.ts",
+        `
+          import data from "./data.json";
+          import "./b.ts";
+          console.log("a:" + typeof data);
+        `,
+      );
+    });
+    await c.expectMessage("b:object", "a:object");
+  },
+});
 devTest("an import that drops its type in the same batch as a save of the file", {
   files: {
     "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),

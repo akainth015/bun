@@ -1813,6 +1813,48 @@ devTest("a saved file keeps the type of an import that an onResolve plugin answe
     await c.expectMessage(`object {"a":4} x:2`);
   },
 });
+devTest("a saved file keeps its type when a module that a plugin makes imports it", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    // The onResolve filter also matches the module that onLoad makes, and the callback declines it.
+    "plugin.ts": `
+      import { join } from "node:path";
+      export default {
+        name: "virtual-config",
+        setup(build) {
+          build.onResolve({ filter: /.*/ }, args => {
+            if (args.path === "my-config") return { path: "config", namespace: "virtual" };
+          });
+          build.onLoad({ filter: /.*/, namespace: "virtual" }, () => ({
+            contents:
+              "import raw from " + JSON.stringify(join(import.meta.dir, "data.json")) + ' with { type: "text" }; export default raw;',
+            loader: "js",
+          }));
+        },
+      };
+    `,
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import raw from "my-config";
+      console.log(typeof raw + " " + raw);
+    `,
+    "data.json": `{"a":1}`,
+  },
+  htmlFiles: ["index.html"],
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(`string {"a":1}`);
+    for (const version of [2, 3]) {
+      await c.expectReload(async () => {
+        await dev.write("data.json", `{"a":${version}}`);
+      });
+      await c.expectMessage(`string {"a":${version}}`);
+    }
+  },
+});
 devTest("a file that an onLoad plugin stops loading is saved with the loader of its extension", {
   files: {
     "bunfig.toml": `
@@ -1913,6 +1955,9 @@ devTest("an import bundles a cached file again only when it asks for another loa
     await dev.write("routes/index.ts", page(text, "text"));
     expect(await answer()).toEqual(expected("string", 3));
     await dev.write("data.json", `{"version":2}`);
+    expect(await answer()).toEqual(expected("string", 4));
+    // The save of data.json made a text module again.
+    await dev.write("routes/index.ts", page(text, "saved again"));
     expect(await answer()).toEqual(expected("string", 4));
   },
 });
@@ -2274,43 +2319,59 @@ for (const serverComponents of [oneServerGraph, separateSSRGraph]) {
     return script.slice(start, script.indexOf("\n  },", start));
   };
 
-  devTest(`a file that browser code imports as text becomes a client component (${mode})`, {
-    framework,
-    files: {
-      "client.ts": `
-        import "bun:bake/client";
-        import source from "./Comp.ts" with { type: "text" };
-        console.log(typeof source);
-      `,
-      "Comp.ts": `
-        import note from "./note.txt";
-        export function Button() { return note; }
-      `,
-      "note.txt": `first note`,
-      "routes/index.ts": `
-        import * as Comp from "../Comp";
-        export default function (req, meta) {
-          return Response.json({ button: typeof Comp.Button, modules: meta.modules });
-        }
-      `,
-    },
-    async test(dev) {
-      // As a module, Comp.ts reads its import of note.txt. As text, it has the source of that import.
-      expect(await browserModule(dev, "Comp.ts")).not.toContain("hmr.imports");
-
-      // The save bundles Comp.ts for the browser with the text loader that its import asks for. The server finds
-      // the directive in the same bundle, and the browser has to get the component.
-      await dev.write(
-        "Comp.ts",
-        `
-          "use client";
+  // `batch`: the save of the file is in one batch with a save of the file that imports its text.
+  for (const batch of [false, true]) {
+    devTest(`a file that browser code imports as text becomes a client component (${mode}, batch: ${batch})`, {
+      framework,
+      files: {
+        "client.ts": `
+          import "bun:bake/client";
+          import source from "./Comp.ts" with { type: "text" };
+          console.log(typeof source);
+        `,
+        "Comp.ts": `
           import note from "./note.txt";
           export function Button() { return note; }
         `,
-      );
-      expect(await browserModule(dev, "Comp.ts")).toContain("hmr.imports");
-    },
-  });
+        "note.txt": `first note`,
+        "routes/index.ts": `
+          import * as Comp from "../Comp";
+          export default function (req, meta) {
+            return Response.json({ button: typeof Comp.Button, modules: meta.modules });
+          }
+        `,
+      },
+      async test(dev) {
+        // As a module, Comp.ts reads its import of note.txt. As text, it has the source of that import.
+        expect(await browserModule(dev, "Comp.ts")).not.toContain("hmr.imports");
+
+        // Comp.ts is bundled for the browser by its path, with the text loader that its import asks for. The
+        // server finds the directive in the same bundle, and the browser has to get the component.
+        {
+          await using changes = await dev.batchChanges();
+          await dev.write(
+            "Comp.ts",
+            `
+              "use client";
+              import note from "./note.txt";
+              export function Button() { return note; }
+            `,
+          );
+          if (batch) {
+            await dev.write(
+              "client.ts",
+              `
+                import "bun:bake/client";
+                import source from "./Comp.ts" with { type: "text" };
+                console.log(typeof source); // saved
+              `,
+            );
+          }
+        }
+        expect(await browserModule(dev, "Comp.ts")).toContain("hmr.imports");
+      },
+    });
+  }
 
   const component = (attribute: string, marker = "") => `
     "use client";

@@ -1,8 +1,8 @@
 // The generator of CI's machine images (scripts/build/ci-images). What these
 // can show is that every image of the spec generates and that a name is a
 // function of the generated files. Whether a bake works is only shown by a bake.
-import { expect, test } from "bun:test";
-import { tempDir } from "harness";
+import { beforeAll, describe, expect, test } from "bun:test";
+import { bunEnv, tempDir } from "harness";
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
@@ -237,4 +237,283 @@ test("what a failed Visual Studio install prints of its logs", () => {
     "Download requested: https://example.com/a/b.vsix?... using WebClient",
     "Is https://aka.ms/vs/17/release/channel reachable?",
   ]);
+});
+
+// A Windows bake runs one program in its first tool and in Packer's last step, and a Windows 11 machine runs it at
+// every start. These are the lines that put it there and run it, for both editions: a bake fails on its exit code.
+test("where a Windows bake and a Windows machine run the program that disables services", () => {
+  using dir = tempDir("ci-images", {});
+  const installed = "C:\\ProgramData\\bun\\disable-services.ps1";
+  const run = `powershell.exe -NoProfile -ExecutionPolicy Bypass -File '${installed}'`;
+  for (const image of images.filter(image => image.os === "windows")) {
+    const windows11 = image.release === "11";
+    const section = recordSection(image, String(dir), "windows-system");
+    expect(
+      section.slice(
+        section.indexOf("New-Item -ItemType Directory -Force 'C:\\ProgramData\\bun' | Out-Null"),
+        section.indexOf('# The "High performance" power plan, and nothing ever sleeps.'),
+      ),
+    ).toEqual([
+      "New-Item -ItemType Directory -Force 'C:\\ProgramData\\bun' | Out-Null",
+      `Copy-Item "$BAKE_DIR\\disable-services.ps1" '${installed}' -Recurse -Force`,
+      run,
+      'if ($LASTEXITCODE -ne 0) { throw "bootstrap: powershell.exe exited with code $LASTEXITCODE" }',
+      ...(windows11
+        ? [
+            "# Windows 11 sets some of them back in a machine it makes from the image, so a machine runs the program",
+            "# at every start as well.",
+            `$action = (New-ScheduledTaskAction -Execute powershell.exe -Argument '-NoProfile -ExecutionPolicy Bypass -File "${installed}"')`,
+            "$settings = (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries)",
+            "Register-ScheduledTask -TaskName DisableServices -Action $action -Trigger (New-ScheduledTaskTrigger -AtStartup) -Settings $settings -User SYSTEM -RunLevel Highest -Force | Out-Null",
+          ]
+        : []),
+    ]);
+
+    const template = readFileSync(join(generateImage(image, String(dir)).directory, "image.pkr.hcl"), "utf8").split(
+      "\n",
+    );
+    const runs = template.flatMap((line, index) => (line === run ? [[template[index - 1], template[index + 1]]] : []));
+    expect(runs).toEqual([
+      [
+        "# What a later tool or the restart set back must not reach the image.",
+        'if ($LASTEXITCODE -ne 0) { throw "disable-services.ps1 exited with code $LASTEXITCODE before Sysprep" }',
+      ],
+      ...(windows11
+        ? [
+            [
+              "# Sysprep sets SysMain back to automatic start.",
+              'if ($LASTEXITCODE -ne 0) { throw "disable-services.ps1 exited with code $LASTEXITCODE after Sysprep" }',
+            ],
+          ]
+        : []),
+    ]);
+    // Sysprep is between the two.
+    expect(template.findIndex(line => line.includes("Sysprep.exe /oobe /generalize"))).toBeGreaterThan(
+      template.indexOf(run),
+    );
+    expect(template.findIndex(line => line.includes("Sysprep.exe /oobe /generalize"))).toBeLessThan(
+      windows11 ? template.lastIndexOf(run) : template.length,
+    );
+  }
+});
+
+// The program itself, run by PowerShell against stand-ins for the services, the Task Scheduler, the updater's
+// processes and the clock of a machine. A Windows machine only runs it in a bake. PowerShell 7 is on the machines of
+// the lint workflow; where it is missing this is skipped.
+const standIns = String.raw`
+param([string] $Program, [Parameter(ValueFromRemainingArguments)] [string[]] $Machines)
+function global:Get-Service($Name, $ErrorAction) {
+  foreach ($one in $Name) {
+    $service = $global:machineServices[$one]
+    if (-not $service) { continue }
+    # A service on its way down has stopped the next time it is read.
+    if ($service.Status -eq "StopPending") { $service.Status = "Stopped" }
+    [pscustomobject] @{ Name = $one; Status = $service.Status; StartType = $service.StartType }
+  }
+}
+function global:Set-Service($Name, $StartupType) {
+  $global:calls += "Set-Service $Name $StartupType"
+  if ($global:machineServices[$Name].Denied) { throw "Access is denied" }
+  $global:machineServices[$Name].StartType = $StartupType
+}
+function global:Stop-Service($Name, [switch] $Force, [switch] $NoWait) {
+  $global:calls += "Stop-Service $Name"
+  $service = $global:machineServices[$Name]
+  if ($service.Refusals -gt 0) {
+    if (--$service.Refusals -eq 0) { $service.Status = "Running" }
+    throw "Cannot stop $Name service on computer '.'."
+  }
+  $service.Status = "StopPending"
+}
+function global:Get-Process($Name, $Id, $ErrorAction) {
+  if ($Id) { Microsoft.PowerShell.Management\Get-Process -Id $Id }
+}
+function global:New-Object($ComObject) {
+  $scheduler = [pscustomobject] @{}
+  $scheduler | Add-Member ScriptMethod Connect { }
+  $scheduler | Add-Member ScriptMethod GetFolder {
+    $folder = [pscustomobject] @{}
+    $folder | Add-Member ScriptMethod GetTasks {
+      foreach ($name in @($global:machineTasks.Keys)) {
+        $task = [pscustomobject] @{ Name = $name }
+        $task | Add-Member ScriptProperty State { $global:machineTasks[$this.Name].State }
+        $task | Add-Member ScriptProperty Enabled { $global:machineTasks[$this.Name].Enabled } {
+          param($value)
+          $global:calls += "Enabled = $value on $($this.Name)"
+          $global:machineTasks[$this.Name].Enabled = $value
+        }
+        $task | Add-Member ScriptMethod Stop { $global:calls += "Stop $($this.Name)"; $global:machineTasks[$this.Name].State = 1 }
+        $task
+      }
+    }
+    $folder
+  }
+  $scheduler
+}
+# The clock of a machine moves only while the program sleeps.
+function global:Get-Date { $global:clock }
+function global:Start-Sleep($Milliseconds) { $global:clock = $global:clock.AddMilliseconds($Milliseconds) }
+
+$all = [ordered] @{}
+foreach ($machine in $Machines) {
+  $global:clock = [datetime] "2026-01-01"
+  $global:machineServices = [ordered] @{
+    WSearch          = @{ Status = "Stopped"; StartType = "Disabled" }
+    wuauserv         = @{ Status = "Stopped"; StartType = "Manual" }
+    DiagTrack        = @{ Status = "Stopped"; StartType = "Disabled" }
+    dmwappushservice = @{ Status = "Stopped"; StartType = "Manual" }
+    PcaSvc           = @{ Status = "Stopped"; StartType = "Disabled" }
+    SysMain          = @{ Status = "Running"; StartType = "Automatic" }
+    edgeupdate       = @{ Status = "StartPending"; StartType = "Automatic"; Refusals = 1 }
+    edgeupdatem      = @{ Status = "Stopped"; StartType = "Manual" }
+  }
+  $global:machineTasks = [ordered] @{
+    "MicrosoftEdgeUpdateTaskMachineCore{9A1458FD}" = @{ State = 3; Enabled = $true }
+    "MicrosoftEdgeUpdateTaskMachineUA{6010953B}"   = @{ State = 4; Enabled = $true }
+    "GoogleUpdateTaskMachineCore"                  = @{ State = 3; Enabled = $true }
+  }
+  switch ($machine) {
+    "as the program left it" {
+      foreach ($name in @($machineServices.Keys)) { $machineServices[$name] = @{ Status = "Stopped"; StartType = "Disabled" } }
+      foreach ($name in @($machineTasks.Keys) -like "MicrosoftEdge*") { $machineTasks[$name] = @{ State = 1; Enabled = $false } }
+    }
+    "SysMain never stops" { $machineServices.SysMain.Refusals = 1000000 }
+    "SysMain cannot be disabled" { $machineServices.SysMain.Denied = $true }
+    "an edition without search indexing" { $machineServices.Remove("WSearch") }
+    "the updater's tasks have another name" { foreach ($name in @($machineTasks.Keys) -like "MicrosoftEdge*") { $machineTasks.Remove($name) } }
+  }
+  $all[$machine] = @(foreach ($run in 1, 2) {
+    $global:calls = @()
+    $global:LASTEXITCODE = 0
+    $began = $global:clock
+    $printed = & $Program
+    @{ exitCode = $LASTEXITCODE; calls = $calls; printed = "$printed"; secondsSlept = ($global:clock - $began).TotalSeconds }
+  })
+}
+ConvertTo-Json $all -Depth 4
+`;
+
+describe.skipIf(!Bun.which("pwsh"))("the program that disables services on a Windows machine", () => {
+  const image = images.find(image => image.os === "windows" && image.release === "11")!;
+  const services = pins.windowsSystem.disabledServices;
+  const tasks = ["MicrosoftEdgeUpdateTaskMachineCore{9A1458FD}", "MicrosoftEdgeUpdateTaskMachineUA{6010953B}"];
+  const allDisabled = [...services.map(name => `${name} Stopped/Disabled`), ...tasks.map(name => `${name} Disabled`)];
+  const machines = [
+    "as Windows 11 makes it",
+    "as the program left it",
+    "SysMain never stops",
+    "SysMain cannot be disabled",
+    "an edition without search indexing",
+    "the updater's tasks have another name",
+  ] as const;
+
+  /** Two runs of the program on each machine: what each asked of Windows, for how long it slept, and how it ended. */
+  let runs: Record<
+    (typeof machines)[number],
+    { exitCode: number; calls: string[]; secondsSlept: number; refused: string; now: string[]; holds: string }[]
+  >;
+  // One PowerShell runs them all. Its first start on the lint workflow's machine takes 5 to 6 seconds.
+  beforeAll(async () => {
+    using dir = tempDir("ci-images-program", { "stand-ins.ps1": standIns });
+    const program = join(generateImage(image, String(dir)).directory, "disable-services.ps1");
+    await using pwsh = Bun.spawn({
+      cmd: ["pwsh", "-NoProfile", "-File", join(String(dir), "stand-ins.ps1"), program, ...machines],
+      env: { ...bunEnv, POWERSHELL_TELEMETRY_OPTOUT: "1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([pwsh.stdout.text(), pwsh.stderr.text(), pwsh.exited]);
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    const printed = JSON.parse(stdout) as Record<
+      string,
+      { exitCode: number; calls: string[]; secondsSlept: number; printed: string }[]
+    >;
+    // Each run adds the line it prints to the log beside the program.
+    expect(
+      readFileSync(join(dirname(program), "disable-services.log"), "utf8")
+        .trimEnd()
+        .split("\n"),
+    ).toEqual(machines.flatMap(machine => printed[machine]!.map(run => run.printed)));
+    runs = Object.fromEntries(
+      machines.map(machine => [
+        machine,
+        printed[machine]!.map(run => ({
+          exitCode: run.exitCode,
+          calls: run.calls,
+          secondsSlept: run.secondsSlept,
+          refused: run.printed.match(/; refused: (.*?); now: /)![1]!,
+          now: run.printed.match(/; now: (.*?); holds: /)![1]!.split(", "),
+          holds: run.printed.match(/; holds: (\w+); \d+ ms, \d+ ms of CPU$/)![1]!,
+        })),
+      ]),
+    ) as typeof runs;
+  }, 30_000);
+
+  test("disables every start type and task first, then stops what runs, and changes nothing the second time", () => {
+    expect(runs["as Windows 11 makes it"]).toEqual([
+      {
+        exitCode: 0,
+        calls: [
+          ...["wuauserv", "dmwappushservice", "SysMain", "edgeupdate", "edgeupdatem"].map(
+            name => `Set-Service ${name} Disabled`,
+          ),
+          ...tasks.map(name => `Enabled = False on ${name}`),
+          `Stop ${tasks[1]}`,
+          // edgeupdate refuses once, while it starts.
+          ...["SysMain", "edgeupdate", "edgeupdate"].map(name => `Stop-Service ${name}`),
+        ],
+        secondsSlept: 1,
+        refused: "",
+        now: allDisabled,
+        holds: "True",
+      },
+      { exitCode: 0, calls: [], secondsSlept: 0, refused: "", now: allDisabled, holds: "True" },
+    ]);
+  });
+
+  test("changes nothing on a machine it left", () => {
+    const unchanged = { exitCode: 0, calls: [], secondsSlept: 0, refused: "", now: allDisabled, holds: "True" };
+    expect(runs["as the program left it"]).toEqual([unchanged, unchanged]);
+  });
+
+  test("a service that never stops is asked for 30 seconds and does not fail a bake: the image has its start type", () => {
+    const [first, second] = runs["SysMain never stops"];
+    expect(first).toMatchObject({
+      exitCode: 0,
+      secondsSlept: 30,
+      refused: "stopped SysMain (Cannot stop SysMain service on computer '.'.)",
+      now: allDisabled.map(state => (state.startsWith("SysMain ") ? "SysMain Running/Disabled" : state)),
+      holds: "True",
+    });
+    // Twice a second.
+    expect(second).toMatchObject({ exitCode: 0, calls: Array(60).fill("Stop-Service SysMain"), holds: "True" });
+  });
+
+  test("a start type that Windows refuses fails the run, and the other changes are made", () => {
+    const [first, second] = runs["SysMain cannot be disabled"];
+    expect(first).toMatchObject({
+      exitCode: 1,
+      refused: "disabled SysMain (Access is denied)",
+      now: allDisabled.map(state => (state.startsWith("SysMain ") ? "SysMain Stopped/Automatic" : state)),
+      holds: "False",
+    });
+    expect(second).toMatchObject({ exitCode: 1, calls: ["Set-Service SysMain Disabled"], holds: "False" });
+  });
+
+  test("a Windows edition that lacks a service has nothing to disable", () => {
+    expect(runs["an edition without search indexing"][0]).toMatchObject({
+      exitCode: 0,
+      now: allDisabled.filter(state => !state.startsWith("WSearch ")),
+      holds: "True",
+    });
+  });
+
+  test("an updater whose tasks are not found is not taken for disabled", () => {
+    expect(runs["the updater's tasks have another name"][0]).toMatchObject({
+      exitCode: 1,
+      refused: "found no task of the Edge updater",
+      now: services.map(name => `${name} Stopped/Disabled`),
+      holds: "False",
+    });
+  });
 });

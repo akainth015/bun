@@ -281,6 +281,51 @@ devTest("a hot update keeps the css loader of a Tailwind stylesheet with another
     await c.style(".tailwind").color.expect.toBe("red");
   },
 });
+devTest("each hot update bundles a Tailwind stylesheet that an import asks for as css", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./tailwind-plugin.ts"]
+    `,
+    // Each bundle of theme.txt adds a class with its number.
+    "tailwind-plugin.ts": `
+      let bundles = 0;
+      export default {
+        name: "tailwind-plugin",
+        setup(build) {
+          build.onLoad({ filter: /theme\\.txt$/ }, async args => ({
+            contents: (await Bun.file(args.path).text()) + " .bundle-" + ++bundles + " { color: blue; }",
+            loader: "css",
+          }));
+        },
+      };
+    `,
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+      body: `hello world`,
+    }),
+    "index.ts": `
+      import "./theme.txt" with { type: "css" };
+      console.log("first");
+    `,
+    "theme.txt": `
+      .tailwind {
+        color: red;
+      }
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("first");
+    await c.style(".bundle-1").color.expect.toBe("#00f");
+    // The save of the only importer does not leave the stylesheet to the import record, which finds it in the cache.
+    await c.expectReload(async () => {
+      await dev.patch("index.ts", { find: "first", replace: "second" });
+    });
+    await c.expectMessage("second");
+    await c.style(".bundle-2").color.expect.toBe("#00f");
+  },
+});
 devTest("a stylesheet that a page links and a script imports as text stays a stylesheet on a save", {
   files: {
     "index.html": emptyHtmlFile({
@@ -366,6 +411,115 @@ devTest("a stylesheet that a route imports stays a stylesheet when browser code 
       `,
     );
     expect(await stylesheet()).toContain("color: #00f");
+  },
+});
+// An import changes between a stylesheet and the text of the same file. `accepts` makes each change a hot update.
+for (const [file, asStylesheet, asText] of [
+  ["styles.css", "", ` with { type: "text" }`],
+  ["theme.txt", ` with { type: "css" }`, ""],
+] as const) {
+  for (const accepts of [false, true]) {
+    const stylesheet = (comment: string) => `
+      import "./${file}"${asStylesheet};
+      globalThis.read = () => "stylesheet ${comment}";
+      ${accepts ? "import.meta.hot.accept();" : ""}
+    `;
+    const text = (comment: string) => `
+      import text from "./${file}"${asText};
+      globalThis.read = () => text.trim() + " ${comment}";
+      ${accepts ? "import.meta.hot.accept();" : ""}
+    `;
+    devTest(`an import of ${file} changes between a stylesheet and its text${accepts ? " in a hot update" : ""}`, {
+      files: {
+        "index.html": emptyHtmlFile({
+          scripts: ["index.ts"],
+          body: `<h1>hello world</h1>`,
+        }),
+        "index.ts": text("1"),
+        [file]: `h1 { color: red; }`,
+      },
+      async test(dev) {
+        await using c = await dev.client("/");
+        const write = async (file: string, contents: string, reloads: boolean) => {
+          if (reloads && !accepts) {
+            await c.expectReload(async () => {
+              await dev.write(file, contents);
+            });
+          } else {
+            await dev.write(file, contents);
+          }
+        };
+        expect(await c.js<string>`read()`).toBe("h1 { color: red; } 1");
+        await c.style("h1").notFound();
+
+        // The module of the file was its text. The import asks for a stylesheet now, and a save of it is a hot update.
+        await write("index.ts", stylesheet("2"), true);
+        expect(await c.js<string>`read()`).toBe("stylesheet 2");
+        await c.style("h1").color.expect.toBe("red");
+        await write(file, `h1 { color: blue; }`, false);
+        await c.style("h1").color.expect.toBe("#00f");
+
+        // The file was a stylesheet. The import asks for its text again.
+        await write("index.ts", text("3"), true);
+        expect(await c.js<string>`read()`).toBe("h1 { color: blue; } 3");
+        await c.style("h1").notFound();
+        await write(file, `h1 { color: green; }`, true);
+        expect(await c.js<string>`read()`).toBe("h1 { color: green; } 3");
+        await c.style("h1").notFound();
+      },
+    });
+  }
+}
+devTest("a stylesheet with another extension stays one when a stylesheet that it imports is deleted", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+      body: `<h1>hello world</h1>`,
+    }),
+    "index.ts": `
+      import "./theme.txt" with { type: "css" };
+      import "./heading.css";
+      import "./util.ts";
+    `,
+    "theme.txt": `
+      @import "./heading.css";
+      body {
+        color: red;
+      }
+    `,
+    "heading.css": `
+      h1 {
+        color: green;
+      }
+    `,
+    "util.ts": `console.log("util");`,
+  },
+  async test(dev) {
+    {
+      await using c = await dev.client("/");
+      await c.expectMessage("util");
+      await c.style("body").color.expect.toBe("red");
+    }
+
+    // An import that does not resolve makes the dev server watch the directory. The delete of heading.css is then
+    // found before the bundle reads a file, and theme.txt, which imports it, is bundled again by its path.
+    await dev.delete("util.ts", { errors: null });
+    await dev.delete("heading.css", { errors: null });
+    await dev.write(
+      "heading.css",
+      `
+        h1 {
+          color: blue;
+        }
+      `,
+      { errors: null },
+    );
+    await dev.write("util.ts", `console.log("util again");`);
+
+    await using c = await dev.client("/");
+    await c.expectMessage("util again");
+    await c.style("body").color.expect.toBe("red");
+    await c.style("h1").color.expect.toBe("#00f");
   },
 });
 devTest("an image that a stylesheet references and a script imports as text stays an asset on a save", {

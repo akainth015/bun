@@ -360,6 +360,53 @@ devTest("a stylesheet that a page links and a script imports as text stays a sty
     }
   },
 });
+devTest("a stylesheet that a page links no more becomes text when the script that imports its text is saved", {
+  files: {
+    "index.html": emptyHtmlFile({
+      styles: ["styles.css"],
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import text from "./styles.css" with { type: "text" };
+      console.log("loaded");
+    `,
+    "styles.css": `
+      body {
+        color: red;
+      }
+    `,
+  },
+  async test(dev) {
+    {
+      await using c = await dev.client("/");
+      await c.expectMessage("loaded");
+      await c.style("body").color.expect.toBe("red");
+    }
+
+    // The import of index.ts is the only one now. A save of the stylesheet does not bundle index.ts, which has no
+    // code for a module of styles.css, so the file stays a stylesheet.
+    await dev.write("index.html", emptyHtmlFile({ scripts: ["index.ts"] }));
+    await dev.write(
+      "styles.css",
+      `
+        body {
+          color: blue;
+        }
+      `,
+    );
+    await dev.write(
+      "index.ts",
+      `
+        import text from "./styles.css" with { type: "text" };
+        console.log(text.replace(/\\s+/g, " ").trim());
+      `,
+    );
+
+    await using c = await dev.client("/");
+    await c.expectMessage("body { color: blue; }");
+    await c.style("body").notFound();
+  },
+});
 devTest("a stylesheet that a route imports stays a stylesheet when browser code imports it as text", {
   framework: {
     fileSystemRouterTypes: [

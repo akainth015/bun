@@ -649,10 +649,6 @@ fn finalize_bundle_inner(
 
     dev.graphs.client.ensure_stale_bit_capacity(false)?;
     dev.graphs.server.ensure_stale_bit_capacity(false)?;
-    dev.graphs
-        .reconcile_requests::<{ Side::Client }>(&dev.router);
-    dev.graphs
-        .reconcile_requests::<{ Side::Server }>(&dev.router);
 
     dev.generation = dev.generation.wrapping_add(1);
     if Environment::ENABLE_LOGS {

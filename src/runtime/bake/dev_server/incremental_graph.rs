@@ -1755,7 +1755,7 @@ impl Graphs {
 
     /// The loader for a file that is bundled again by its path, when it is not the loader of that
     /// path.
-    pub(crate) fn rebundle_loader<const SIDE: Side>(
+    fn rebundle_loader<const SIDE: Side>(
         &mut self,
         router: &FrameworkRouter,
         index: FileIndex<SIDE>,
@@ -1763,14 +1763,12 @@ impl Graphs {
     where
         Self: AsMut<IncrementalGraph<SIDE>>,
     {
-        if matches!(SIDE, Side::Client) {
-            let file = &self.client.bundled_files.values()[index.get() as usize];
-            if file.html_route_bundle_index.is_some() {
-                return Some(Loader::Html);
-            }
-            if matches!(file.content, Content::CssRoot(_)) {
-                return Some(Loader::Css);
-            }
+        if matches!(SIDE, Side::Client)
+            && self.client.bundled_files.values()[index.get() as usize]
+                .html_route_bundle_index
+                .is_some()
+        {
+            return Some(Loader::Html);
         }
         self.requested_loader(router, index)
     }

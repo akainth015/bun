@@ -315,6 +315,59 @@ devTest("a stylesheet that a page links and a script imports as text stays a sty
     }
   },
 });
+devTest("a stylesheet that a route imports stays a stylesheet when browser code imports it as text", {
+  framework: {
+    fileSystemRouterTypes: [
+      { root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts", clientEntryPoint: "./client.ts" },
+    ],
+  },
+  files: {
+    "server.ts": `
+      export function render(request, meta) {
+        return Response.json({ page: meta.pageModule.default(), styles: meta.styles });
+      }
+    `,
+    "client.ts": `import "bun:bake/client";`,
+    "routes/index.ts": `
+      import "../styles.css";
+      export default () => "page";
+    `,
+    "styles.css": `
+      body {
+        color: red;
+      }
+    `,
+  },
+  async test(dev) {
+    // The stylesheet that the route gives to the browser.
+    const stylesheet = async () => {
+      const { styles } = await dev.fetch("/").json();
+      expect(styles).toHaveLength(1);
+      return await dev.fetch(styles[0]).text();
+    };
+    expect(await stylesheet()).toContain("color: red");
+
+    // The only import of styles.css in the browser graph asks for its text.
+    await dev.write(
+      "client.ts",
+      `
+        import "bun:bake/client";
+        import text from "./styles.css" with { type: "text" };
+        console.log(typeof text);
+      `,
+    );
+    expect(await stylesheet()).toContain("color: red");
+    await dev.write(
+      "styles.css",
+      `
+        body {
+          color: blue;
+        }
+      `,
+    );
+    expect(await stylesheet()).toContain("color: #00f");
+  },
+});
 devTest("an image that a stylesheet references and a script imports as text stays an asset on a save", {
   files: {
     "index.html": emptyHtmlFile({

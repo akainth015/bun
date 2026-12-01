@@ -242,7 +242,7 @@ devTest("editing a stylesheet imported with the css loader from a file with anot
     await c.style("body").color.expect.toBe("#00f");
   },
 });
-devTest("a hot update keeps the css loader of a Tailwind stylesheet with another extension", {
+devTest("a hot update bundles a Tailwind stylesheet with another extension again, with the css loader", {
   files: {
     "bunfig.toml": `
       [serve.static]
@@ -250,53 +250,13 @@ devTest("a hot update keeps the css loader of a Tailwind stylesheet with another
     `,
     // The name turns on the list of Tailwind stylesheets, which the dev server bundles again with each hot update.
     "tailwind-plugin.ts": `
-      export default {
-        name: "tailwind-plugin",
-        setup() {},
-      };
-    `,
-    "index.html": emptyHtmlFile({
-      scripts: ["index.ts"],
-      body: `hello world`,
-    }),
-    "index.ts": `
-      import "./theme.txt" with { type: "css" };
-      console.log("first");
-    `,
-    "theme.txt": `
-      .tailwind {
-        color: red;
-      }
-    `,
-  },
-  async test(dev) {
-    await using c = await dev.client("/");
-    await c.expectMessage("first");
-    await c.style(".tailwind").color.expect.toBe("red");
-    // The hot update used to bundle theme.txt with the text loader of its extension.
-    await c.expectReload(async () => {
-      await dev.patch("index.ts", { find: "first", replace: "second" });
-    });
-    await c.expectMessage("second");
-    await c.style(".tailwind").color.expect.toBe("red");
-  },
-});
-devTest("each hot update bundles a Tailwind stylesheet that an import asks for as css", {
-  files: {
-    "bunfig.toml": `
-      [serve.static]
-      plugins = ["./tailwind-plugin.ts"]
-    `,
-    // Each bundle of theme.txt adds a class with its number.
-    "tailwind-plugin.ts": `
       let bundles = 0;
       export default {
         name: "tailwind-plugin",
         setup(build) {
-          build.onLoad({ filter: /theme\\.txt$/ }, async args => ({
-            contents: (await Bun.file(args.path).text()) + " .bundle-" + ++bundles + " { color: blue; }",
-            loader: "css",
-          }));
+          build.onLoad({ filter: /theme\\.txt$/ }, () => {
+            console.log("theme.txt bundle " + ++bundles);
+          });
         },
       };
     `,
@@ -317,13 +277,16 @@ devTest("each hot update bundles a Tailwind stylesheet that an import asks for a
   async test(dev) {
     await using c = await dev.client("/");
     await c.expectMessage("first");
-    await c.style(".bundle-1").color.expect.toBe("#00f");
-    // The save of the only importer does not leave the stylesheet to the import record, which finds it in the cache.
+    await c.style(".tailwind").color.expect.toBe("red");
+    await dev.output.waitForLine(/theme\.txt bundle 1/);
+    // The hot update used to bundle theme.txt with the text loader of its extension. The stylesheet is not left
+    // to the import record of index.ts, which finds it in the cache.
     await c.expectReload(async () => {
       await dev.patch("index.ts", { find: "first", replace: "second" });
     });
     await c.expectMessage("second");
-    await c.style(".bundle-2").color.expect.toBe("#00f");
+    await dev.output.waitForLine(/theme\.txt bundle 2/);
+    await c.style(".tailwind").color.expect.toBe("red");
   },
 });
 devTest("a stylesheet that a page links and a script imports as text stays a stylesheet on a save", {
@@ -367,7 +330,7 @@ devTest("a stylesheet that a page links no more becomes text when the script tha
       scripts: ["index.ts"],
     }),
     "index.ts": `
-      import text from "./styles.css" with { type: "text" };
+      import "./styles.css" with { type: "text" };
       console.log("loaded");
     `,
     "styles.css": `
@@ -377,15 +340,17 @@ devTest("a stylesheet that a page links no more becomes text when the script tha
     `,
   },
   async test(dev) {
-    {
-      await using c = await dev.client("/");
-      await c.expectMessage("loaded");
-      await c.style("body").color.expect.toBe("red");
-    }
+    await using c = await dev.client("/");
+    await c.expectMessage("loaded");
+    await c.style("body").color.expect.toBe("red");
 
-    // The import of index.ts is the only one now. A save of the stylesheet does not bundle index.ts, which has no
-    // code for a module of styles.css, so the file stays a stylesheet.
-    await dev.write("index.html", emptyHtmlFile({ scripts: ["index.ts"] }));
+    // The import of index.ts is the only one now. It has no code for a module of styles.css, and a save of the
+    // stylesheet does not bundle index.ts again: the file stays a stylesheet.
+    await c.expectReload(async () => {
+      await dev.write("index.html", emptyHtmlFile({ scripts: ["index.ts"] }));
+    });
+    await c.expectMessage("loaded");
+    await c.style("body").color.expect.toBe("red");
     await dev.write(
       "styles.css",
       `
@@ -394,15 +359,17 @@ devTest("a stylesheet that a page links no more becomes text when the script tha
         }
       `,
     );
-    await dev.write(
-      "index.ts",
-      `
-        import text from "./styles.css" with { type: "text" };
-        console.log(text.replace(/\\s+/g, " ").trim());
-      `,
-    );
+    await c.style("body").color.expect.toBe("#00f");
 
-    await using c = await dev.client("/");
+    await c.expectReload(async () => {
+      await dev.write(
+        "index.ts",
+        `
+          import text from "./styles.css" with { type: "text" };
+          console.log(text.replace(/\\s+/g, " ").trim());
+        `,
+      );
+    });
     await c.expectMessage("body { color: blue; }");
     await c.style("body").notFound();
   },
@@ -517,6 +484,66 @@ for (const [file, asStylesheet, asText] of [
     });
   }
 }
+devTest("a route changes its import of a file between a stylesheet and its text", {
+  framework: {
+    fileSystemRouterTypes: [
+      { root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts", clientEntryPoint: "./client.ts" },
+    ],
+  },
+  files: {
+    "server.ts": `
+      export function render(request, meta) {
+        const page = meta.pageModule.default();
+        if (new URL(request.url).searchParams.has("json")) return Response.json({ page, styles: meta.styles.length });
+        const scripts = meta.modules.map(src => '<script type="module" src="' + src + '"></script>').join("");
+        const links = meta.styles.map(href => '<link rel="stylesheet" href="' + href + '">').join("");
+        return new Response("<!DOCTYPE html><html><head>" + links + "</head><body><h1>" + page + "</h1>" + scripts + "</body></html>", {
+          headers: { "Content-Type": "text/html" },
+        });
+      }
+    `,
+    "client.ts": `console.log("client up");`,
+    "routes/index.ts": `
+      import "../styles.css";
+      export default () => "1:stylesheet";
+    `,
+    "styles.css": `h1 { color: red; }`,
+  },
+  async test(dev) {
+    // What the route gives, and how many stylesheets it links.
+    const route = async () => await dev.fetch("/?json").json();
+    await using c = await dev.client("/");
+    await c.expectMessage("client up");
+    expect(await route()).toEqual({ page: "1:stylesheet", styles: 1 });
+    await c.style("h1").color.expect.toBe("red");
+
+    await c.expectReload(async () => {
+      await dev.write(
+        "routes/index.ts",
+        `
+          import text from "../styles.css" with { type: "text" };
+          export default () => "2:" + text.trim();
+        `,
+      );
+    });
+    await c.expectMessage("client up");
+    expect(await route()).toEqual({ page: "2:h1 { color: red; }", styles: 0 });
+    await c.style("h1").notFound();
+
+    await c.expectReload(async () => {
+      await dev.write(
+        "routes/index.ts",
+        `
+          import "../styles.css";
+          export default () => "3:stylesheet";
+        `,
+      );
+    });
+    await c.expectMessage("client up");
+    expect(await route()).toEqual({ page: "3:stylesheet", styles: 1 });
+    await c.style("h1").color.expect.toBe("red");
+  },
+});
 devTest("a stylesheet with another extension stays one when a stylesheet that it imports is deleted", {
   files: {
     "index.html": emptyHtmlFile({

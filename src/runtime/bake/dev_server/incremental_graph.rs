@@ -1569,7 +1569,6 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
         let was_module = found_existing && gop.value_ptr.kind != FileKind::Css;
         *gop.value_ptr = File {
             kind: FileKind::Css,
-            built: ctx.built(index),
             ..Default::default()
         };
         if !found_existing {
@@ -1803,8 +1802,7 @@ impl Graphs {
 
     /// Whether a file that is bundled again can be left to the import records of its importers:
     /// `is_bundled_again` is true for each importer in use, and there is one. Only a stale file is
-    /// bundled for an import record. A file with a failure to clear or with a loader of its own is
-    /// not left to them.
+    /// bundled for an import record, and a file with a loader of its own is not left to them.
     pub(crate) fn is_left_to_importers<const SIDE: Side>(
         &self,
         router: &FrameworkRouter,
@@ -1815,9 +1813,7 @@ impl Graphs {
         Self: AsRef<IncrementalGraph<SIDE>>,
     {
         let graph = self.as_ref();
-        if !graph.stale_files.is_set(file.get() as usize)
-            || graph.get_file_by_index(file).failed
-            || self.own_loader(router, file).is_some()
+        if !graph.stale_files.is_set(file.get() as usize) || self.own_loader(router, file).is_some()
         {
             return false;
         }

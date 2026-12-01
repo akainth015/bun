@@ -1356,6 +1356,8 @@ const importAttributeSequences: [name: string, start: Partial<Shape>, ...steps: 
     [{ a: "plain", b: "plain" }, "plain"], [save, "plain"]],
   ["two importers add the type in one batch", { a: "plain", b: "plain" },
     [{ a: "typed", b: "typed" }, "typed"], [save, "typed"]],
+  ["two importers drop the type in the batch that saves the file", { a: "typed", b: "typed" },
+    [{ a: "plain", b: "plain", save: true }, "plain"], [save, "plain"]],
   ["two importers change the type in one batch", { a: "typed", b: "typed" },
     [{ a: "other", b: "other" }, "other"], [save, "other"]],
   ["a second importer asks for the same type", { b: "typed" },
@@ -1578,6 +1580,32 @@ devTest("a file imported with a type is deleted in the batch that saves its impo
       await dev.write("data.json", `{"a":2}`);
     });
     await c.expectMessage(`string {"a":2}`);
+  },
+});
+devTest("a file with an error is fixed in the batch that removes its import with a type", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import { x } from "./app.txt" with { type: "js" };
+      console.log("x:" + x);
+    `,
+    "app.txt": `export const x = 1;`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("x:1");
+    await dev.write("app.txt", `export const x = ;`, {
+      errors: ["app.txt:1:18: error: Unexpected ;"],
+    });
+
+    // The importer is bundled again with the file, and has no import record of it. The bundle of app.txt by its
+    // path is what removes the error.
+    await c.expectReload(async () => {
+      await using batch = await dev.batchChanges();
+      await dev.write("app.txt", `export const x = 2;`);
+      await dev.write("index.ts", `console.log("no import");`);
+    });
+    await c.expectMessage("no import");
   },
 });
 devTest("an accepted hot update keeps the text loader of a saved file", {

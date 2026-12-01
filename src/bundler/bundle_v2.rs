@@ -499,8 +499,6 @@ pub mod bv2_impl {
             pub(crate) const SSR: u8 = 1 << 2;
             /// When set, `.CLIENT` is also set.
             pub(crate) const CSS: u8 = 1 << 3;
-            /// The html file of a route. When set, `.CLIENT` is also set.
-            pub(crate) const HTML: u8 = 1 << 4;
             #[inline]
             pub(crate) fn client(self) -> bool {
                 self.0 & Self::CLIENT != 0
@@ -517,14 +515,10 @@ pub mod bv2_impl {
             pub(crate) fn css(self) -> bool {
                 self.0 & Self::CSS != 0
             }
-            #[inline]
-            pub(crate) fn html(self) -> bool {
-                self.0 & Self::HTML != 0
-            }
         }
 
-        /// A file that the dev server asks for by its path. A loader is what the imports of the
-        /// file ask for in that graph, when it is not the loader of the path: see
+        /// A file that the dev server asks for by its path. A loader is the one that the dev server
+        /// gives the file in that graph, when it is not the loader of the path: see
         /// `BundleV2::requested_file_loader`. The SSR graph takes `server_loader` too.
         #[derive(Copy, Clone)]
         pub struct EntryPoint<'a> {
@@ -2490,7 +2484,7 @@ pub mod bv2_impl {
             };
             self.increment_scan_counter();
             let source_index = Index::source(self.graph.input_files.len() as u32);
-            let loader = self.requested_file_loader(&result.path_pair.primary, loader);
+            let (loader, flags) = self.requested_file_loader(&result.path_pair.primary, loader);
 
             let path = self.path_with_pretty_initialized(&result.path_pair.primary, target)?;
             path.assert_pretty_is_valid();
@@ -2508,6 +2502,7 @@ pub mod bv2_impl {
                 },
                 loader,
                 side_effects: result.primary_side_effects_data,
+                flags,
                 ..Default::default()
             })?;
             let mut task = Box::new(ParseTask::init(&result, path, source_index, self));
@@ -2537,12 +2532,23 @@ pub mod bv2_impl {
         }
 
         /// The dev server passes `Loader::Html` for the html file of a route, whose extension need not be `.html`, and
-        /// the loader that the imports of a file ask for: see `ImportRecordFlags::ASKS_FOR_LOADER`.
-        fn requested_file_loader(&self, path: &Fs::Path<'_>, loader: Option<Loader>) -> Loader {
-            loader.unwrap_or_else(|| {
-                path.loader(&self.transpiler.options.loaders)
-                    .unwrap_or(Loader::File)
-            })
+        /// the loader that the imports of a file ask for: see `ImportRecordFlags::ASKS_FOR_LOADER`. The flags say
+        /// whether that is another loader than the one of the path.
+        fn requested_file_loader(
+            &self,
+            path: &Fs::Path<'_>,
+            loader: Option<Loader>,
+        ) -> (Loader, crate::Graph::InputFileFlags) {
+            use crate::Graph::InputFileFlags;
+            let path_loader = path
+                .loader(&self.transpiler.options.loaders)
+                .unwrap_or(Loader::File);
+            match loader {
+                Some(loader) if loader != path_loader => {
+                    (loader, InputFileFlags::LOADER_WAS_ASKED_FOR)
+                }
+                _ => (path_loader, InputFileFlags::empty()),
+            }
         }
 
         /// `loader`: see `requested_file_loader`.
@@ -2591,7 +2597,7 @@ pub mod bv2_impl {
             self.increment_scan_counter();
             let source_index = Index::source(self.graph.input_files.len() as u32);
 
-            let loader = self.requested_file_loader(path, loader);
+            let (loader, flags) = self.requested_file_loader(path, loader);
 
             let path = self.path_with_pretty_initialized(path, target)?;
             path.assert_pretty_is_valid();
@@ -2610,6 +2616,7 @@ pub mod bv2_impl {
                 },
                 loader,
                 side_effects,
+                flags,
                 ..Default::default()
             })?;
             let task_path = self.parse_task_path(result, path, target);
@@ -3057,14 +3064,7 @@ pub mod bv2_impl {
             for entry in files {
                 let (abs_path, flags) = (entry.abs_path, entry.flags);
                 let server_target = self.transpiler.options.target;
-                // A stylesheet is one by its content, like the html file of a route.
-                let client_loader = if flags.html() {
-                    Some(Loader::Html)
-                } else if flags.css() {
-                    Some(Loader::Css)
-                } else {
-                    entry.client_loader
-                };
+                let client_loader = entry.client_loader;
 
                 struct TargetCheck {
                     should_dispatch: bool,
@@ -6185,7 +6185,10 @@ pub mod bv2_impl {
                         .loader(&self.transpiler_for_target(target).options.loaders)
                         .unwrap_or(Loader::File);
                     let asked = super::loader_of_import(loader, import_record, path_loader);
-                    if asked != path_loader {
+                    // package.json and tsconfig.json are jsonc by default, which reads all that json reads.
+                    if asked != path_loader
+                        && !(asked == Loader::Json && path_loader == Loader::Jsonc)
+                    {
                         import_record.loader = Some(asked);
                         import_record
                             .flags
@@ -6360,6 +6363,7 @@ pub mod bv2_impl {
                 resolve_task.jsx.development = jsx_development;
 
                 resolve_task.loader = Some(import_record_loader);
+                resolve_task.loader_was_asked_for = request.is_some();
                 if let Some(secondary) = &resolve_result.path_pair.secondary {
                     if !secondary.is_disabled
                         && !core::ptr::eq(secondary, path)
@@ -6432,6 +6436,11 @@ pub mod bv2_impl {
                             bun_alloc::AstAlloc::vec()
                         },
                         key_loader,
+                        flags: if new_task.loader_was_asked_for {
+                            crate::Graph::InputFileFlags::LOADER_WAS_ASKED_FOR
+                        } else {
+                            Default::default()
+                        },
                         ..Default::default()
                     };
 
